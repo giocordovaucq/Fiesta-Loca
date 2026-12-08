@@ -2,9 +2,12 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
-const { verificarToken, JWT_SECRET } = require('../middleware/auth');
+const { verificarToken, verificarRol, JWT_SECRET } = require('../middleware/auth');
 
 const router = express.Router();
+
+const MAX_INTENTOS_LOGIN = 4;
+const MINUTOS_BLOQUEO = 15;
 
 // RF-01: Registrarse (Crea Usuario + registro especializado en Clientes)
 router.post('/registro', async (req, res) => {
@@ -73,7 +76,7 @@ router.post('/registro', async (req, res) => {
   }
 });
 
-// RF-01: Iniciar sesión
+// RF-01: Iniciar sesión con bloqueo automático tras 4 intentos fallidos
 router.post('/login', async (req, res) => {
   const { correo, contrasena } = req.body;
 
@@ -83,7 +86,11 @@ router.post('/login', async (req, res) => {
 
   try {
     const result = await db.query(
-      'SELECT id_usuario, nombre, correo, contrasena_hash, rol FROM usuarios WHERE correo = $1',
+      `SELECT id_usuario, nombre, correo, contrasena_hash, rol,
+              COALESCE(intentos_fallidos, 0) AS intentos_fallidos,
+              bloqueado_hasta
+       FROM usuarios
+       WHERE correo = $1`,
       [correo.toLowerCase().trim()]
     );
 
@@ -92,10 +99,67 @@ router.post('/login', async (req, res) => {
     }
 
     const user = result.rows[0];
+    const ahora = new Date();
+
+    // Si existía un bloqueo temporal que ya venció, restablecer contador automáticamente
+    let intentosPrevios = Number(user.intentos_fallidos || 0);
+    if (user.bloqueado_hasta) {
+      const finBloqueo = new Date(user.bloqueado_hasta);
+      if (finBloqueo > ahora) {
+        const minutosRestantes = Math.max(1, Math.ceil((finBloqueo - ahora) / 60000));
+        return res.status(423).json({
+          error: `Cuenta bloqueada por seguridad tras ${MAX_INTENTOS_LOGIN} intentos fallidos. Intenta nuevamente en ${minutosRestantes} minuto(s) o solicita desbloqueo al administrador.`,
+          bloqueado: true,
+          bloqueadoHasta: user.bloqueado_hasta,
+        });
+      } else {
+        intentosPrevios = 0;
+        await db.query(
+          'UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_usuario = $1',
+          [user.id_usuario]
+        );
+      }
+    }
+
     const valida = await bcrypt.compare(contrasena, user.contrasena_hash);
 
     if (!valida) {
-      return res.status(401).json({ error: 'Credenciales inválidas.' });
+      const nuevosIntentos = intentosPrevios + 1;
+
+      if (nuevosIntentos >= MAX_INTENTOS_LOGIN) {
+        const bloqueoRes = await db.query(
+          `UPDATE usuarios
+           SET intentos_fallidos = $1,
+               bloqueado_hasta = NOW() + ($2 || ' minutes')::interval
+           WHERE id_usuario = $3
+           RETURNING bloqueado_hasta`,
+          [nuevosIntentos, String(MINUTOS_BLOQUEO), user.id_usuario]
+        );
+        return res.status(423).json({
+          error: `Usuario bloqueado por superar ${MAX_INTENTOS_LOGIN} intentos fallidos de contraseña. Podrás reintentar en ${MINUTOS_BLOQUEO} minutos.`,
+          bloqueado: true,
+          bloqueadoHasta: bloqueoRes.rows[0].bloqueado_hasta,
+        });
+      }
+
+      await db.query(
+        'UPDATE usuarios SET intentos_fallidos = $1 WHERE id_usuario = $2',
+        [nuevosIntentos, user.id_usuario]
+      );
+
+      const restantes = MAX_INTENTOS_LOGIN - nuevosIntentos;
+      return res.status(401).json({
+        error: `Contraseña incorrecta. Te ${restantes === 1 ? 'queda 1 intento' : `quedan ${restantes} intentos`} antes de bloquear la cuenta.`,
+        intentosRestantes: restantes,
+      });
+    }
+
+    // Login exitoso: limpiar contador de intentos fallidos y bloqueo
+    if (intentosPrevios > 0 || user.bloqueado_hasta) {
+      await db.query(
+        'UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_usuario = $1',
+        [user.id_usuario]
+      );
     }
 
     const token = jwt.sign(
@@ -122,6 +186,30 @@ router.post('/login', async (req, res) => {
   } catch (err) {
     console.error('Error en login:', err);
     res.status(500).json({ error: 'Error interno al iniciar sesión.' });
+  }
+});
+
+// Desbloquear cuenta de usuario (Exclusivo Dueño)
+router.put('/desbloquear/:id', verificarToken, verificarRol('Dueño'), async (req, res) => {
+  const idUsuario = Number(req.params.id);
+  try {
+    const upd = await db.query(
+      `UPDATE usuarios
+       SET intentos_fallidos = 0,
+           bloqueado_hasta = NULL
+       WHERE id_usuario = $1
+       RETURNING id_usuario, nombre, correo`,
+      [idUsuario]
+    );
+    if (upd.rows.length === 0) {
+      return res.status(404).json({ error: 'Usuario no encontrado.' });
+    }
+    res.json({
+      mensaje: `Cuenta de "${upd.rows[0].nombre}" desbloqueada exitosamente.`,
+      usuario: upd.rows[0],
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Error al desbloquear la cuenta del usuario.' });
   }
 });
 
